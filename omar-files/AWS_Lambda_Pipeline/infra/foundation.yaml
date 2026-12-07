@@ -1,0 +1,87 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Capstone (TEAM SAKE) Lambda pipeline - foundation layer. Owns the pipeline data bucket.
+  Kept in its own stack so redeploying or deleting the Lambda stack never touches stored data.
+
+Parameters:
+  BucketName:
+    Type: String
+    Default: capstone-lambda-104044935482
+  NoncurrentVersionDays:
+    Type: Number
+    Default: 7
+    Description: Days to keep overwritten/deleted object versions before they expire.
+  TmpExpirationDays:
+    Type: Number
+    Default: 30
+    Description: Days before objects under tmp/ are deleted.
+
+Resources:
+  PipelineBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Ref BucketName
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      LifecycleConfiguration:
+        Rules:
+          - Id: expire-noncurrent-versions
+            Status: Enabled
+            NoncurrentVersionExpiration:
+              NoncurrentDays: !Ref NoncurrentVersionDays
+          - Id: abort-incomplete-multipart-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+          - Id: expire-tmp
+            Status: Enabled
+            Prefix: tmp/
+            ExpirationInDays: !Ref TmpExpirationDays
+      Tags:
+        - Key: project
+          Value: capstone-sake
+        - Key: component
+          Value: lambda-pipeline
+
+  PipelineBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref PipelineBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt PipelineBucket.Arn
+              - !Sub '${PipelineBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+Outputs:
+  PipelineBucketName:
+    Value: !Ref PipelineBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketName'
+  PipelineBucketArn:
+    Value: !GetAtt PipelineBucket.Arn
+    Export:
+      Name: !Sub '${AWS::StackName}-BucketArn'
