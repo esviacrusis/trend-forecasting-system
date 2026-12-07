@@ -137,6 +137,8 @@ celerybeat.pid
 # Environments
 .env
 .envrc
+.artifacts/
+artifacts/
 .venv
 env/
 venv/
@@ -215,6 +217,26 @@ __marimo__/
 
 # VS Code local settings
 .vscode/
+
+# ==================================================
+# Sensitive and generated project data
+# ==================================================
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Project snapshots and deployment packages
+archives/
+*.zip
+*.tar.gz
+
+# Raw or generated datasets and exports
+files/*.csv
+files/*.xlsx
+files/*.xls
+
+# Generated reports and visualizations
+files/*.html
 
 # Local state / session files
 state.json
