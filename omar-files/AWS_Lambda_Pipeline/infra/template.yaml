@@ -1,0 +1,225 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Capstone (TEAM SAKE) Lambda pipeline - compute layer. Functions are invoked explicitly by
+  scripts/run_pipeline.py (no S3 triggers, so no self-invocation loops). Data lives in the foundation stack's bucket.
+
+Parameters:
+  FoundationStack:
+    Type: String
+    Default: capstone-lambda-foundation
+  SourceBucket:
+    Type: String
+    Default: sake-trend-forecast-capstone-2026
+    Description: Existing project bucket; the functions may only READ under SourcePrefix.
+  SourcePrefix:
+    Type: String
+    Default: clone-capstone/
+  ImageReservedConcurrency:
+    Type: Number
+    Default: 0
+    Description: >
+      Per-function cap for the image function (0 = no cap). Leave 0 while the account limit is 10,
+      because AWS keeps 10 unreserved; set e.g. 50 after the quota increase.
+  AlertBudgetUsd:
+    Type: Number
+    Default: 10
+  AlertEmail1:
+    Type: String
+  AlertEmail2:
+    Type: String
+    Default: ''
+
+Conditions:
+  CapImageConcurrency: !Not [!Equals [!Ref ImageReservedConcurrency, 0]]
+  HasSecondEmail: !Not [!Equals [!Ref AlertEmail2, '']]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [x86_64]
+    Layers: [!Ref DepsLayer]
+    Environment:
+      Variables:
+        PIPELINE_BUCKET:
+          Fn::ImportValue: !Sub '${FoundationStack}-BucketName'
+        SOURCE_BUCKET: !Ref SourceBucket
+        SOURCE_PREFIX: !Ref SourcePrefix
+    Tags:
+      project: capstone-sake
+      component: lambda-pipeline
+
+Resources:
+  DepsLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: capstone-lambda-deps
+      Description: numpy, pandas, pillow, onnxruntime (manylinux x86_64, CPython 3.12)
+      ContentUri: ../build/layer
+      CompatibleRuntimes: [python3.12]
+      RetentionPolicy: Delete
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: pipeline-bucket-access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadInputsAndResults
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}/inputs/*'
+                    - Bucket: {'Fn::ImportValue': !Sub '${FoundationStack}-BucketName'}
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}/results/*'
+                    - Bucket: {'Fn::ImportValue': !Sub '${FoundationStack}-BucketName'}
+              - Sid: WriteResultsAndTmpOnly
+                Effect: Allow
+                Action: s3:PutObject
+                Resource:
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}/results/*'
+                    - Bucket: {'Fn::ImportValue': !Sub '${FoundationStack}-BucketName'}
+                  - !Sub
+                    - 'arn:aws:s3:::${Bucket}/tmp/*'
+                    - Bucket: {'Fn::ImportValue': !Sub '${FoundationStack}-BucketName'}
+              - Sid: ListPipelineBucket
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - 'arn:aws:s3:::${Bucket}'
+                  - Bucket: {'Fn::ImportValue': !Sub '${FoundationStack}-BucketName'}
+                Condition:
+                  StringLike:
+                    s3:prefix: ['inputs/*', 'results/*', 'tmp/*']
+        - PolicyName: source-clone-read-only
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ReadCloneOnly
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:aws:s3:::${SourceBucket}/${SourcePrefix}*'
+              - Sid: ListCloneOnly
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:aws:s3:::${SourceBucket}'
+                Condition:
+                  StringLike:
+                    s3:prefix: [!Sub '${SourcePrefix}*']
+      Tags:
+        - {Key: project, Value: capstone-sake}
+        - {Key: component, Value: lambda-pipeline}
+
+  TextColorsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: capstone-lambda-text-colors
+      Description: Step 1 social color extraction (text + hashtags) for one platform x brand
+      CodeUri: ../build/app
+      Handler: pipeline.text_colors.handler
+      Role: !GetAtt PipelineRole.Arn
+      MemorySize: 2048
+      Timeout: 600
+
+  ImageColorsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: capstone-lambda-image-colors
+      Description: Garment-only colors (SegFormer-B2 clothes mask + CIELAB k-means) of a batch of apparel images
+      CodeUri: ../build/app
+      Handler: pipeline.image_colors.handler
+      Role: !GetAtt PipelineRole.Arn
+      MemorySize: 3008
+      Timeout: 600
+      EphemeralStorage:
+        Size: 1024
+      Environment:
+        Variables:
+          MODEL_KEY: inputs/models/segformer_b2_clothes.onnx
+      ReservedConcurrentExecutions: !If [CapImageConcurrency, !Ref ImageReservedConcurrency, !Ref AWS::NoValue]
+
+  WeeklyAggregateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: capstone-lambda-weekly-aggregate
+      Description: Weekly color time series from a run's text and image results
+      CodeUri: ../build/app
+      Handler: pipeline.weekly.handler
+      Role: !GetAtt PipelineRole.Arn
+      MemorySize: 3008
+      Timeout: 900
+
+  SeasonAggregateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: capstone-lambda-season-aggregate
+      Description: Season-level color signals (social + runway) from a run's text and image results
+      CodeUri: ../build/app
+      Handler: pipeline.seasonal.handler
+      Role: !GetAtt PipelineRole.Arn
+      MemorySize: 3008
+      Timeout: 900
+
+  SeasonAggregateLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SeasonAggregateFunction}'
+      RetentionInDays: 30
+  TextColorsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${TextColorsFunction}'
+      RetentionInDays: 30
+  ImageColorsLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ImageColorsFunction}'
+      RetentionInDays: 30
+  WeeklyAggregateLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${WeeklyAggregateFunction}'
+      RetentionInDays: 30
+
+  EarlyWarningBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: capstone-lambda-early-warning
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit: {Amount: !Ref AlertBudgetUsd, Unit: USD}
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail1}
+            - !If [HasSecondEmail, {SubscriptionType: EMAIL, Address: !Ref AlertEmail2}, !Ref AWS::NoValue]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers:
+            - {SubscriptionType: EMAIL, Address: !Ref AlertEmail1}
+            - !If [HasSecondEmail, {SubscriptionType: EMAIL, Address: !Ref AlertEmail2}, !Ref AWS::NoValue]
+
+Outputs:
+  TextColorsFunctionName:
+    Value: !Ref TextColorsFunction
+  ImageColorsFunctionName:
+    Value: !Ref ImageColorsFunction
+  WeeklyAggregateFunctionName:
+    Value: !Ref WeeklyAggregateFunction
+  SeasonAggregateFunctionName:
+    Value: !Ref SeasonAggregateFunction
+  PipelineRoleArn:
+    Value: !GetAtt PipelineRole.Arn
