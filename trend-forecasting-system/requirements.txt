@@ -10,5 +10,6 @@ plotly
 psycopg2-binary
 python-dotenv
 scikit-learn
+joblib
 SQLAlchemy
 streamlit

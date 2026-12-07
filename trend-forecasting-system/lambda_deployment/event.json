@@ -1,0 +1,21 @@
+{
+  "record": {
+    "color_id": 1,
+    "color_name": "Smoke Test Color",
+    "season": "SS",
+    "year": 2025,
+    "runway_looks_with_color": 0.0,
+    "runway_prominence_score": 0.0,
+    "editorial_mention_count": 0.0,
+    "editorial_weighted_score": 0.0,
+    "twitter_weighted_engagement": 0.0,
+    "instagram_weighted_engagement": 0.0,
+    "cross_platform_coverage": 0.0,
+    "avg_velocity_score": 0.0,
+    "avg_persistence_score": 0.0,
+    "google_trends_avg_index": 0.0,
+    "google_trends_acceleration": 0.0,
+    "time_to_peak_days": 0.0,
+    "features_json": {}
+  }
+}

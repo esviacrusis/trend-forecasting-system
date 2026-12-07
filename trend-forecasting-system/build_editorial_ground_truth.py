@@ -21,6 +21,11 @@ Pipeline order:
     4. build_model_predictions.py
     5. build_trend_insights.py
     6. app.py
+
+Revision notation — 2026-11-30 23:08:41 PST:
+- This loader reflects the legacy AS-IS workbook and matching behavior.
+- It will be further revised to consume the approved SS2025 editorial staging outputs, accepted NBS mappings, governed label policy, and corrected editorial-ground-truth-first sequence.
+- This notation records planned revision only; no behavior is changed by this note.
 """
 
 from __future__ import annotations

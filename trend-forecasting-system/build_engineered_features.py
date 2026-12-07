@@ -30,13 +30,32 @@ Output grain
 Notes
 - This is still a capstone-friendly implementation
 - Editorial features remain NULL for now
-- run_id is supported but optional in this file
+- run_id is automatically created for a normal manual execution
+- an existing run_id may be supplied for a controlled rerun
+
+Revision notation — 2026-11-30 23:08:41 PST:
+- This module documents the current AS-IS feature-building behavior.
+- It will be further revised to align with the corrected editorial-ground-truth-first architecture and the approved NBS/season/year reconciliation flow.
+- This notation records planned revision only; no behavior is changed by this note.
+
+Revision notation — 2026-12-01 18:46:14 PST:
+- Manual executions now create and register a UUID automatically when `--run-id` is omitted.
+- Controlled reruns may supply an existing registered UUID with `--run-id`.
+- Run metadata is closed after successful completion or recorded as failed after an exception.
+- Production orchestration should supply an approved explicit UUID rather than relying on implicit run creation.
+
+Revision notation — 2026-12-04 PST:
+- Feature construction now requires explicit season, year, feature-window start, and feature-window end inputs.
+- The SS2026 run therefore uses the approved `Spring`, `2026`, `2025-08-01`, and `2025-11-30` contract.
+- This is an implementation change for controlled testing; production orchestration should pass the approved values from its run configuration.
 """
 
 from __future__ import annotations
 
 import json
-from datetime import timedelta
+import argparse
+import uuid
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import psycopg2
@@ -52,7 +71,57 @@ def get_connection():
     return psycopg2.connect(**Config.from_env().db_connection_params())
 
 
-def fetch_runway_context(conn) -> List[Tuple]:
+def create_run_record(conn, run_id: str, params: Dict[str, Any], notes: str) -> None:
+    """Register an automatically created feature-build run."""
+    sql = """
+        INSERT INTO runs (run_id, pipeline_name, params_json, notes)
+        VALUES (%s, %s, %s::jsonb, %s)
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            sql,
+            (
+                run_id,
+                "engineered_features_build",
+                json.dumps(params),
+                notes,
+            ),
+        )
+    conn.commit()
+
+
+def verify_run_record(conn, run_id: str) -> None:
+    """Fail before feature insertion when an explicit run UUID is unknown."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM runs WHERE run_id = %s::uuid", (run_id,))
+        if cur.fetchone() is None:
+            raise ValueError(f"No runs record exists for run_id: {run_id}")
+
+
+def update_run_record(
+    conn,
+    run_id: str,
+    params: Dict[str, Any],
+    notes: str,
+) -> None:
+    """Append run metadata and close the run after success or failure."""
+    sql = """
+        UPDATE runs
+        SET finished_at = NOW(),
+            params_json = params_json || %s::jsonb,
+            notes = %s
+        WHERE run_id = %s::uuid
+    """
+    with conn.cursor() as cur:
+        cur.execute(sql, (json.dumps(params), notes, run_id))
+    conn.commit()
+
+
+def fetch_runway_context(
+    conn,
+    season: Optional[str] = None,
+    year: Optional[int] = None,
+) -> List[Tuple]:
     """
     Build one runway season context row per color_id, season, year.
 
@@ -92,30 +161,38 @@ def fetch_runway_context(conn) -> List[Tuple]:
         WHERE s.season IS NOT NULL
           AND s.year IS NOT NULL
           AND s.show_date IS NOT NULL
+          AND (%s IS NULL OR s.season = %s)
+          AND (%s IS NULL OR s.year = %s)
         GROUP BY rcp.color_id, s.season, s.year
         ORDER BY s.year, s.season, rcp.color_id
     """
 
     with conn.cursor() as cur:
-        cur.execute(sql)
+        cur.execute(sql, (season, season, year, year))
         return cur.fetchall()
 
 
-def derive_feature_window(first_show_date, last_show_date):
+def derive_feature_window(
+    first_show_date,
+    last_show_date,
+    feature_window_start: date,
+    feature_window_end: date,
+):
     """
     Define the feature window for one runway season.
 
-    MVP rule:
-    - start at first runway show date
-    - end 28 days after the last runway show date
+    The approved feature window is explicit and must not be inferred from
+    ingestion time or from runway dates.
     """
 
     if first_show_date is None or last_show_date is None:
         raise ValueError("Cannot derive feature window without runway show dates")
 
-    feature_window_start = first_show_date
-    feature_window_end = last_show_date + timedelta(days=28)
 
+    if feature_window_start is None or feature_window_end is None:
+        raise ValueError("Explicit feature-window start and end are required")
+    if feature_window_start > feature_window_end:
+        raise ValueError("Feature-window start cannot be after feature-window end")
     return feature_window_start, feature_window_end
 
 
@@ -314,6 +391,8 @@ def build_rows(
     conn,
     runway_context_rows: List[Tuple],
     run_id: Optional[str] = None,
+    feature_window_start: Optional[date] = None,
+    feature_window_end: Optional[date] = None,
 ) -> List[Tuple]:
     """
     Build insert-ready rows for engineered_features starting from runway context.
@@ -330,22 +409,25 @@ def build_rows(
         runway_looks_with_color,
         runway_prominence_score,
     ) in runway_context_rows:
-        feature_window_start, feature_window_end = derive_feature_window(
-            first_show_date, last_show_date
+        row_window_start, row_window_end = derive_feature_window(
+            first_show_date,
+            last_show_date,
+            feature_window_start,
+            feature_window_end,
         )
 
         platform_metrics = fetch_platform_metrics(
             conn=conn,
             color_id=color_id,
-            window_start=feature_window_start,
-            window_end=feature_window_end,
+            window_start=row_window_start,
+            window_end=row_window_end,
         )
 
         trends_metrics = fetch_trends_metrics(
             conn=conn,
             color_id=color_id,
-            window_start=feature_window_start,
-            window_end=feature_window_end,
+            window_start=row_window_start,
+            window_end=row_window_end,
         )
 
         adoption_curve = classify_adoption_curve(
@@ -381,8 +463,8 @@ def build_rows(
             color_id,  # color_id
             season,  # season
             int(year),  # year
-            feature_window_start,  # feature_window_start
-            feature_window_end,  # feature_window_end
+            row_window_start,  # feature_window_start
+            row_window_end,  # feature_window_end
             int(runway_looks_with_color) if runway_looks_with_color is not None else None,
             (
                 round(float(runway_prominence_score), 3)
@@ -441,10 +523,8 @@ def insert_engineered_features(conn, rows: List[Tuple]) -> None:
     """
     Upsert engineered feature rows into engineered_features.
 
-    Important note:
-    - If run_id is NULL, PostgreSQL uniqueness will allow multiple rows
-      because NULL values do not collide in a UNIQUE constraint.
-    - For strict idempotency across reruns, pass a real run_id.
+    run_id is always a real UUID. PostgreSQL uniqueness is therefore
+    effective for reruns that use the same run_id and feature grain.
     """
 
     sql = """
@@ -507,7 +587,13 @@ def insert_engineered_features(conn, rows: List[Tuple]) -> None:
     conn.commit()
 
 
-def main(run_id: Optional[str] = None):
+def main(
+    run_id: Optional[str] = None,
+    season: Optional[str] = None,
+    year: Optional[int] = None,
+    feature_window_start: Optional[date] = None,
+    feature_window_end: Optional[date] = None,
+):
     """
     Main pipeline step:
     1. Derive runway color-season-year contexts from shows + runway_color_presence
@@ -515,10 +601,52 @@ def main(run_id: Optional[str] = None):
     3. Upsert rows into engineered_features
     """
 
+    if not season or year is None or feature_window_start is None or feature_window_end is None:
+        raise ValueError(
+            "Explicit --season, --year, --feature-window-start, and "
+            "--feature-window-end are required."
+        )
+
+    requested_season = season
+    if season.upper() == "SS2026":
+        season = "Spring"
+
+    if feature_window_start > feature_window_end:
+        raise ValueError("Feature-window start cannot be after feature-window end")
+
+    automatic_run = run_id is None
+    if automatic_run:
+        run_id = str(uuid.uuid4())
+    else:
+        try:
+            run_id = str(uuid.UUID(str(run_id)))
+        except (ValueError, AttributeError, TypeError) as exc:
+            raise ValueError(f"Invalid run_id UUID: {run_id}") from exc
+
     conn = get_connection()
 
     try:
-        runway_context_rows = fetch_runway_context(conn)
+        if automatic_run:
+            create_run_record(
+                conn,
+                run_id,
+                {
+                    "feature_builder": "build_engineered_features.py",
+                    "run_mode": "automatic_manual_execution",
+                    "season": season,
+                    "requested_season": requested_season,
+                    "year": year,
+                    "feature_window_start": str(feature_window_start),
+                    "feature_window_end": str(feature_window_end),
+                },
+                "Automatically created engineered-features build run.",
+            )
+            print(f"Created run record {run_id}")
+        else:
+            verify_run_record(conn, run_id)
+            print(f"Using existing run record {run_id}")
+
+        runway_context_rows = fetch_runway_context(conn, season=season, year=year)
 
         if not runway_context_rows:
             raise ValueError(
@@ -527,14 +655,44 @@ def main(run_id: Optional[str] = None):
 
         print(f"Found {len(runway_context_rows)} runway color-season contexts")
 
-        insert_rows = build_rows(conn, runway_context_rows, run_id=run_id)
+        insert_rows = build_rows(
+            conn,
+            runway_context_rows,
+            run_id=run_id,
+            feature_window_start=feature_window_start,
+            feature_window_end=feature_window_end,
+        )
         print(f"Built {len(insert_rows)} engineered feature rows")
 
         insert_engineered_features(conn, insert_rows)
         print(f"Upserted {len(insert_rows)} rows into engineered_features")
+        update_run_record(
+            conn,
+            run_id,
+            {
+                "feature_row_count": len(insert_rows),
+                "run_status": "completed",
+                "season": season,
+                "requested_season": requested_season,
+                "year": year,
+                "feature_window_start": str(feature_window_start),
+                "feature_window_end": str(feature_window_end),
+            },
+            f"Completed engineered-features build with {len(insert_rows)} rows.",
+        )
+        print(f"Completed run {run_id}")
 
     except Exception as e:
         conn.rollback()
+        try:
+            update_run_record(
+                conn,
+                run_id,
+                {"run_status": "failed", "error": str(e)},
+                f"Failed engineered-features build: {e}",
+            )
+        except Exception:
+            conn.rollback()
         print(f"Error building engineered_features: {e}")
         raise
     finally:
@@ -542,4 +700,42 @@ def main(run_id: Optional[str] = None):
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(
+        description="Build engineered features for a registered pipeline run."
+    )
+    parser.add_argument(
+        "--run-id",
+        required=False,
+        help="Existing runs UUID for a controlled rerun; omit to create one automatically.",
+    )
+    parser.add_argument(
+        "--season",
+        required=True,
+        help="Runway season scope, for example Spring or SS2026.",
+    )
+    parser.add_argument(
+        "--year",
+        required=True,
+        type=int,
+        help="Runway season year, for example 2026.",
+    )
+    parser.add_argument(
+        "--feature-window-start",
+        required=True,
+        type=date.fromisoformat,
+        help="Inclusive feature-window start date in YYYY-MM-DD format.",
+    )
+    parser.add_argument(
+        "--feature-window-end",
+        required=True,
+        type=date.fromisoformat,
+        help="Inclusive feature-window end date in YYYY-MM-DD format.",
+    )
+    args = parser.parse_args()
+    main(
+        run_id=args.run_id,
+        season=args.season,
+        year=args.year,
+        feature_window_start=args.feature_window_start,
+        feature_window_end=args.feature_window_end,
+    )
